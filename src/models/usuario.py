@@ -28,11 +28,16 @@ class Usuario(db.Model):
     email = db.Column(db.String(120), nullable=False, unique=True)
     password_hash = db.Column(db.String(200), nullable=False)
     nombre = db.Column(db.String(100), nullable=False)
-    rol = db.Column(db.String(20), default='usuario')  # 'admin' o 'usuario'
-    empresa_id = db.Column(db.Integer, db.ForeignKey('empresas.id'), nullable=False)
+    rol = db.Column(db.String(20), default='usuario')  # 'admin', 'usuario' o 'super_admin'
+    empresa_id = db.Column(db.Integer, db.ForeignKey('empresas.id'), nullable=True) # Super admin no pertenece a ninguna empresa
     activo = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     last_login = db.Column(db.DateTime)
+
+    # Campos para modo restringido/demo
+    modo_restringido = db.Column(db.Boolean, default=False)
+    fecha_expiracion = db.Column(db.DateTime, nullable=True)
+    limite_vendedores = db.Column(db.Integer, nullable=True)
     
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)

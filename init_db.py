@@ -25,11 +25,28 @@ def init_database():
         print("  - usuarios")
         print("  - evaluaciones")
         
+        # Crear usuario Super Admin
+        super_admin_email = os.environ.get('SUPER_ADMIN_EMAIL', 'superadmin@example.com')
+        super_admin_password = os.environ.get('SUPER_ADMIN_PASSWORD', 'superadmin123')
+
+        if not Usuario.query.filter_by(email=super_admin_email).first():
+            super_admin = Usuario(
+                email=super_admin_email,
+                nombre='Super Administrador',
+                rol='super_admin',
+                empresa_id=None # No pertenece a ninguna empresa
+            )
+            super_admin.set_password(super_admin_password)
+            db.session.add(super_admin)
+            db.session.commit()
+            print("\n✓ Usuario Super Admin creado:")
+            print(f"  - Email: {super_admin_email}")
+            print(f"  - Password: {super_admin_password}")
+
         print("\n✅ Base de datos inicializada exitosamente")
         print("\nPróximos pasos:")
-        print("1. Registra tu primera empresa usando el endpoint POST /api/auth/registro-empresa")
-        print("2. Inicia sesión con el usuario administrador")
-        print("3. Comienza a crear evaluaciones")
+        print("1. Inicia sesión como Super Admin para gestionar empresas.")
+        print("2. O registra tu primera empresa usando el endpoint POST /api/auth/registro-empresa")
 
 if __name__ == '__main__':
     init_database()

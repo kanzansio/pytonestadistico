@@ -8,6 +8,8 @@ from src.models.evaluacion import db
 from src.models.usuario import Empresa, Usuario
 from src.routes.auth import auth_bp
 from src.routes.evaluacion import evaluacion_bp
+from src.routes.superadmin import superadmin_bp
+from src.routes.export import export_bp
 
 app = Flask(__name__, static_folder=os.path.join(os.path.dirname(__file__), 'static'))
 
@@ -20,6 +22,8 @@ app.config['PERMANENT_SESSION_LIFETIME'] = 86400  # 24 horas
 # Registrar blueprints
 app.register_blueprint(auth_bp, url_prefix='/api/auth')
 app.register_blueprint(evaluacion_bp, url_prefix='/api')
+app.register_blueprint(superadmin_bp, url_prefix='/api/superadmin')
+app.register_blueprint(export_bp, url_prefix='/api/export')
 
 # uncomment if you need to use database
 app.config['SQLALCHEMY_DATABASE_URI'] = f"sqlite:///{os.path.join(os.path.dirname(__file__), 'database', 'app.db')}"
