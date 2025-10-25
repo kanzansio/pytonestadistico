@@ -1,7 +1,8 @@
-from flask import Blueprint, request, jsonify, session
+from flask import Blueprint, request, jsonify, session, current_app
 from src.models.usuario import db, Usuario, Empresa
 from datetime import datetime
 from functools import wraps
+from itsdangerous import URLSafeTimedSerializer
 
 auth_bp = Blueprint('auth', __name__)
 
@@ -11,6 +12,20 @@ def login_required(f):
     def decorated_function(*args, **kwargs):
         if 'user_id' not in session:
             return jsonify({'error': 'No autenticado'}), 401
+        return f(*args, **kwargs)
+    return decorated_function
+
+# Decorador para requerir rol de super_admin
+def super_admin_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_id' not in session:
+            return jsonify({'error': 'No autenticado'}), 401
+
+        usuario = Usuario.query.get(session['user_id'])
+        if not usuario or usuario.rol != 'super_admin':
+            return jsonify({'error': 'Acceso denegado. Se requiere rol de súper administrador'}), 403
+
         return f(*args, **kwargs)
     return decorated_function
 
@@ -240,3 +255,57 @@ def cambiar_password():
     
     return jsonify({'message': 'Contraseña actualizada exitosamente'}), 200
 
+@auth_bp.route('/generar-token-vendedor', methods=['POST'])
+@admin_required
+def generar_token_vendedor():
+    """(Admin) Genera un token de registro para un nuevo vendedor"""
+    admin = Usuario.query.get(session['user_id'])
+
+    # Validar restricciones de modo demo
+    if admin.modo_restringido:
+        if admin.fecha_expiracion and datetime.utcnow() > admin.fecha_expiracion:
+            return jsonify({'error': 'Tu período de demostración ha expirado.'}), 403
+
+        vendedores_actuales = Usuario.query.filter_by(empresa_id=admin.empresa_id, rol='usuario').count()
+        if admin.limite_vendedores is not None and vendedores_actuales >= admin.limite_vendedores:
+            return jsonify({'error': f'Has alcanzado el límite de {admin.limite_vendedores} vendedores para tu cuenta demo.'}), 403
+
+    s = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
+    token = s.dumps({'empresa_id': admin.empresa_id, 'admin_id': admin.id})
+
+    # Aquí podrías enviar el token por email, por ahora lo devolvemos en la respuesta
+    # url_registro = url_for('auth.registro_vendedor', token=token, _external=True)
+
+    return jsonify({'token': token}), 200
+
+@auth_bp.route('/registro-vendedor/<token>', methods=['POST'])
+def registro_vendedor(token):
+    """(Público) Registra un vendedor usando un token de invitación"""
+    s = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
+    try:
+        data_token = s.loads(token, max_age=86400) # Token válido por 24 horas
+    except Exception:
+        return jsonify({'error': 'El token es inválido o ha expirado'}), 400
+
+    data_request = request.get_json()
+    required_fields = ['nombre', 'email', 'password']
+    if not all(field in data_request for field in required_fields):
+        return jsonify({'error': 'Nombre, email y password son requeridos'}), 400
+
+    if Usuario.query.filter_by(email=data_request['email']).first():
+        return jsonify({'error': 'El email ya está registrado'}), 400
+
+    try:
+        vendedor = Usuario(
+            email=data_request['email'],
+            nombre=data_request['nombre'],
+            rol='usuario',
+            empresa_id=data_token['empresa_id']
+        )
+        vendedor.set_password(data_request['password'])
+        db.session.add(vendedor)
+        db.session.commit()
+        return jsonify({'message': 'Vendedor registrado exitosamente', 'usuario': vendedor.to_dict()}), 201
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 500

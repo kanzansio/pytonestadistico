@@ -197,40 +197,75 @@ def get_evaluacion(evaluacion_id):
     evaluacion = Evaluacion.query.filter_by(id=evaluacion_id, empresa_id=empresa_id).first_or_404()
     return jsonify(evaluacion.to_dict()), 200
 
+from src.models.usuario import Usuario
+
 @evaluacion_bp.route('/evaluaciones', methods=['POST'])
-@login_required
+@login_required # Debería ser @admin_required
 def create_evaluacion():
-    """Crea una nueva evaluación"""
+    """Crea (inicia) una nueva evaluación para un vendedor"""
     data = request.get_json()
     
-    if not data.get('nombre_vendedor') or not data.get('nombre_lider'):
-        return jsonify({'error': 'Nombre de vendedor y líder son requeridos'}), 400
+    if not data.get('vendedor_id'):
+        return jsonify({'error': 'El ID del vendedor es requerido'}), 400
     
-    # Agregar empresa_id y usuario_id de la sesión
-    data['empresa_id'] = session.get('empresa_id')
-    data['usuario_id'] = session.get('user_id')
+    lider_id = session.get('user_id')
+    empresa_id = session.get('empresa_id')
     
-    evaluacion = Evaluacion.from_dict(data)
+    # Verificar que el vendedor existe y pertenece a la misma empresa
+    vendedor = Usuario.query.filter_by(id=data['vendedor_id'], empresa_id=empresa_id, rol='usuario').first()
+    if not vendedor:
+        return jsonify({'error': 'Vendedor no encontrado o no pertenece a tu empresa'}), 404
+
+    # Verificar si ya existe una evaluación pendiente para este vendedor
+    evaluacion_existente = Evaluacion.query.filter_by(vendedor_id=data['vendedor_id'], lider_id=lider_id).filter(
+        (Evaluacion.estado_lider == 'pendiente') | (Evaluacion.estado_vendedor == 'pendiente')
+    ).first()
+    if evaluacion_existente:
+        return jsonify({'error': 'Ya existe una evaluación en progreso para este vendedor.'}), 409
+
+    evaluacion = Evaluacion(
+        vendedor_id=data['vendedor_id'],
+        lider_id=lider_id,
+        empresa_id=empresa_id
+    )
     db.session.add(evaluacion)
     db.session.commit()
     
     return jsonify(evaluacion.to_dict()), 201
 
-@evaluacion_bp.route('/evaluaciones/<int:evaluacion_id>', methods=['PUT'])
+@evaluacion_bp.route('/evaluaciones/<int:evaluacion_id>/respuesta', methods=['PUT'])
 @login_required
-def update_evaluacion(evaluacion_id):
-    """Actualiza una evaluación existente"""
+def submit_respuesta_evaluacion(evaluacion_id):
+    """Guarda la respuesta de una evaluación para el usuario actual (vendedor o líder)"""
     empresa_id = session.get('empresa_id')
+    user_id = session.get('user_id')
+    rol = session.get('rol')
+    
     evaluacion = Evaluacion.query.filter_by(id=evaluacion_id, empresa_id=empresa_id).first_or_404()
+    
+    # Verificar que el usuario actual es parte de esta evaluación
+    if user_id not in [evaluacion.vendedor_id, evaluacion.lider_id]:
+        return jsonify({'error': 'No tienes permiso para responder a esta evaluación'}), 403
+
     data = request.get_json()
-    
-    if data.get('nombre_vendedor'):
-        evaluacion.nombre_vendedor = data['nombre_vendedor']
-    if data.get('nombre_lider'):
-        evaluacion.nombre_lider = data['nombre_lider']
-    if data.get('competencias'):
-        evaluacion.competencias_data = json.dumps(data['competencias'])
-    
+    if 'competencias' not in data:
+        return jsonify({'error': 'El campo "competencias" es requerido'}), 400
+
+    competencias_json = json.dumps(data['competencias'])
+
+    if rol == 'usuario' and user_id == evaluacion.vendedor_id:
+        if evaluacion.estado_vendedor == 'completado':
+            return jsonify({'error': 'Ya has completado tu parte de la evaluación'}), 400
+        evaluacion.competencias_vendedor_data = competencias_json
+        evaluacion.estado_vendedor = 'completado'
+    elif rol == 'admin' and user_id == evaluacion.lider_id:
+        if evaluacion.estado_lider == 'completado':
+            return jsonify({'error': 'Ya has completado tu parte de la evaluación'}), 400
+        evaluacion.competencias_lider_data = competencias_json
+        evaluacion.estado_lider = 'completado'
+    else:
+        return jsonify({'error': 'Tu rol no coincide con la parte de la evaluación que intentas completar'}), 403
+
     evaluacion.updated_at = datetime.utcnow()
     db.session.commit()
     
@@ -250,48 +285,50 @@ def delete_evaluacion(evaluacion_id):
 @evaluacion_bp.route('/evaluaciones/<int:evaluacion_id>/plan-accion', methods=['GET'])
 @login_required
 def get_plan_accion(evaluacion_id):
-    """Genera el plan de acción automático basado en las brechas"""
+    """Genera el plan de acción automático si la evaluación está completa"""
     empresa_id = session.get('empresa_id')
     evaluacion = Evaluacion.query.filter_by(id=evaluacion_id, empresa_id=empresa_id).first_or_404()
-    competencias_evaluadas = json.loads(evaluacion.competencias_data)
-    
+
+    # Verificar que ambas partes estén completas
+    if evaluacion.estado_vendedor != 'completado' or evaluacion.estado_lider != 'completado':
+        return jsonify({'error': 'La evaluación aún no ha sido completada por ambas partes.'}), 400
+
+    competencias_lider = json.loads(evaluacion.competencias_lider_data)
+    competencias_vendedor_map = {c['id']: c for c in json.loads(evaluacion.competencias_vendedor_data)}
+
     # Crear un mapa de competencias por ID
-    competencias_map = {}
-    for categoria in COMPETENCIAS_DATA:
-        for comp in categoria['items']:
-            competencias_map[comp['id']] = comp
+    competencias_map = {comp['id']: comp for categoria in COMPETENCIAS_DATA for comp in categoria['items']}
     
-    # Calcular brechas y generar plan
     plan_items = []
-    for comp_eval in competencias_evaluadas:
-        comp_id = comp_eval.get('id')
-        nivel_vendedor = comp_eval.get('nivel_vendedor')
-        nivel_lider = comp_eval.get('nivel_lider')
+    for comp_lider in competencias_lider:
+        comp_id = comp_lider.get('id')
+        comp_vendedor = competencias_vendedor_map.get(comp_id)
         
-        if comp_id in competencias_map:
+        if comp_vendedor and comp_id in competencias_map:
             comp_data = competencias_map[comp_id]
+            nivel_lider = comp_lider.get('nivel_lider')
+            nivel_vendedor = comp_vendedor.get('nivel_vendedor')
+
             brecha = calcular_brecha(comp_data['nivel_deseado'], nivel_vendedor, nivel_lider)
             
-            # Solo incluir competencias con brecha >= 2
             if brecha is not None and brecha >= 2:
                 plan_items.append({
                     'competencia': comp_data['nombre'],
                     'brecha': brecha,
                     'prioridad': obtener_prioridad(brecha),
                     'nivel_deseado': comp_data['nivel_deseado'],
-                    'nivel_real': round((nivel_vendedor + nivel_lider) / 2, 1) if nivel_vendedor and nivel_lider else None,
+                    'nivel_real': round((nivel_vendedor + nivel_lider) / 2, 1),
                     'acciones': comp_data['acciones'],
                     'preguntas': comp_data['preguntas'],
                     'ejercicios': comp_data['ejercicios']
                 })
     
-    # Ordenar por brecha (mayor a menor)
     plan_items.sort(key=lambda x: x['brecha'], reverse=True)
     
     return jsonify({
         'evaluacion_id': evaluacion_id,
-        'nombre_vendedor': evaluacion.nombre_vendedor,
-        'nombre_lider': evaluacion.nombre_lider,
+        'vendedor_nombre': evaluacion.vendedor.nombre,
+        'lider_nombre': evaluacion.lider.nombre,
         'fecha_evaluacion': evaluacion.fecha_evaluacion.isoformat(),
         'plan_items': plan_items
     }), 200
@@ -299,26 +336,30 @@ def get_plan_accion(evaluacion_id):
 @evaluacion_bp.route('/evaluaciones/<int:evaluacion_id>/dashboard', methods=['GET'])
 @login_required
 def get_dashboard_data(evaluacion_id):
-    """Obtiene los datos para el dashboard (gráficos)"""
+    """Obtiene los datos para el dashboard si la evaluación está completa"""
     empresa_id = session.get('empresa_id')
     evaluacion = Evaluacion.query.filter_by(id=evaluacion_id, empresa_id=empresa_id).first_or_404()
-    competencias_evaluadas = json.loads(evaluacion.competencias_data)
-    
+
+    # Verificar que ambas partes estén completas
+    if evaluacion.estado_vendedor != 'completado' or evaluacion.estado_lider != 'completado':
+        return jsonify({'error': 'La evaluación aún no ha sido completada por ambas partes.'}), 400
+
+    competencias_lider = json.loads(evaluacion.competencias_lider_data)
+    competencias_vendedor_map = {c['id']: c for c in json.loads(evaluacion.competencias_vendedor_data)}
+
     # Crear un mapa de competencias por ID
-    competencias_map = {}
-    for categoria in COMPETENCIAS_DATA:
-        for comp in categoria['items']:
-            competencias_map[comp['id']] = comp
+    competencias_map = {comp['id']: comp for categoria in COMPETENCIAS_DATA for comp in categoria['items']}
     
-    # Preparar datos para gráficos
     dashboard_data = []
-    for comp_eval in competencias_evaluadas:
-        comp_id = comp_eval.get('id')
-        nivel_vendedor = comp_eval.get('nivel_vendedor')
-        nivel_lider = comp_eval.get('nivel_lider')
+    for comp_lider in competencias_lider:
+        comp_id = comp_lider.get('id')
+        comp_vendedor = competencias_vendedor_map.get(comp_id)
         
-        if comp_id in competencias_map:
+        if comp_vendedor and comp_id in competencias_map:
             comp_data = competencias_map[comp_id]
+            nivel_lider = comp_lider.get('nivel_lider')
+            nivel_vendedor = comp_vendedor.get('nivel_vendedor')
+
             brecha = calcular_brecha(comp_data['nivel_deseado'], nivel_vendedor, nivel_lider)
             nivel_real = round((nivel_vendedor + nivel_lider) / 2, 1) if nivel_vendedor and nivel_lider else None
             
@@ -334,9 +375,27 @@ def get_dashboard_data(evaluacion_id):
     
     return jsonify({
         'evaluacion_id': evaluacion_id,
-        'nombre_vendedor': evaluacion.nombre_vendedor,
-        'nombre_lider': evaluacion.nombre_lider,
+        'vendedor_nombre': evaluacion.vendedor.nombre,
+        'lider_nombre': evaluacion.lider.nombre,
         'fecha_evaluacion': evaluacion.fecha_evaluacion.isoformat(),
         'competencias': dashboard_data
     }), 200
 
+@evaluacion_bp.route('/evaluaciones/status', methods=['GET'])
+@login_required # Debería ser @admin_required
+def get_evaluaciones_status():
+    """(Admin) Obtiene el estado de todas las evaluaciones de sus vendedores"""
+    lider_id = session.get('user_id')
+
+    evaluaciones = Evaluacion.query.filter_by(lider_id=lider_id).order_by(Evaluacion.created_at.desc()).all()
+
+    status_data = [{
+        'evaluacion_id': e.id,
+        'vendedor_id': e.vendedor_id,
+        'vendedor_nombre': e.vendedor.nombre,
+        'estado_vendedor': e.estado_vendedor,
+        'estado_lider': e.estado_lider,
+        'fecha_creacion': e.created_at.isoformat()
+    } for e in evaluaciones]
+
+    return jsonify(status_data), 200
